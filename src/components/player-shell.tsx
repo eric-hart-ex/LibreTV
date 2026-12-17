@@ -6,6 +6,7 @@ import Hls, { type HlsConfig } from 'hls.js';
 
 import { PlaybackRecovery, describeHlsError } from '@/lib/playback-recovery';
 import { createHlsLoader } from '@/lib/hls-loader';
+import { canUseNativeHls, configureNativeHls } from '@/lib/native-hls';
 import {
   getVideoPrefetcher,
   getNextEpisodePrefetcher,
@@ -423,7 +424,19 @@ export function PlayerShell({
     const triggerRestore = attachRestoreListeners(video, mediaUrl);
 
     if (isNativeMediaUrl(mediaUrl)) {
+      video.setAttribute('x-webkit-airplay', 'allow');
+      video.disableRemotePlayback = false;
       video.src = mediaUrl;
+      video.load();
+      video.play().catch(() => {});
+      return;
+    }
+
+    // Safari 的原生 HLS 使用真实清单 URL，Apple TV 可以独立请求；hls.js 的
+    // MSE/MMS Blob URL 只在当前页面上下文有效，交给 AirPlay 会一直加载。
+    // 非原生 HLS 浏览器仍走下方既有 hls.js 链路，缓存/广告过滤/恢复逻辑不变。
+    if (canUseNativeHls(video)) {
+      configureNativeHls(video, mediaUrl);
       video.load();
       video.play().catch(() => {});
       return;
