@@ -1,6 +1,7 @@
 /** 服务端上游请求工具：超时、重试、安全跳转、JSON 解析 */
 
-import { allowLivePrivate, checkLiveUrlAllowed, checkUpstreamAllowed, runWithSSRFProtection } from './ssrf';
+import { isWorkersRuntime } from './workers-upstream';
+import { fetchWorkerUpstream, allowLivePrivate, checkLiveUrlAllowed, checkUpstreamAllowed, runWithSSRFProtection } from './ssrf';
 
 export interface FetchOptions extends RequestInit {
   timeoutMs?: number;
@@ -119,16 +120,20 @@ export async function fetchWithSafeRedirects(
       else init.signal.addEventListener('abort', () => controller.abort(init.signal?.reason), { once: true });
     }
     for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-      const verdict = allowPrivate
-        ? await checkLiveUrlAllowed(current)
-        : await checkUpstreamAllowed(current);
-      if (!verdict.ok) {
-        throw new Error(`跳转目标被拒绝: ${verdict.reason}`);
+      // Workers 在发送前由 fetchWorkerUpstream 统一校验，避免重复 DoH。
+      if (!isWorkersRuntime()) {
+        const verdict = allowPrivate
+          ? await checkLiveUrlAllowed(current)
+          : await checkUpstreamAllowed(current);
+        if (!verdict.ok) {
+          throw new Error(`跳转目标被拒绝: ${verdict.reason}`);
+        }
       }
       const timer = headerTimeoutMs ? setTimeout(() => controller.abort(), headerTimeoutMs) : null;
       let res: Response;
       try {
-        res = await fetch(current, { ...init, signal: controller.signal, redirect: 'manual' });
+        const send = isWorkersRuntime() ? fetchWorkerUpstream : fetch;
+        res = await send(current, { ...init, signal: controller.signal, redirect: 'manual' });
       } catch (err: unknown) {
         normalizeSSRFError(err);
       } finally {
@@ -160,7 +165,7 @@ export async function fetchUpstreamWithMeta(url: string, options: FetchOptions =
   let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      if (!safeRedirects) {
+      if (!safeRedirects && !isWorkersRuntime()) {
         // 这条快捷路径不经过 fetchWithSafeRedirects 的逐跳预检，原本只靠连接层
         // Agent 兜底。开启出网代理后 ProxyAgent 由代理建立 TCP 连接并解析域名，
         // 连接层校验整层失效，必须在这里补一次应用层校验，否则代理模式下

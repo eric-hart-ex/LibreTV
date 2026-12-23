@@ -3,8 +3,15 @@ import type { LookupAddress } from 'node:dns';
 import { BlockList } from 'node:net';
 import { lookup as callbackLookup } from 'node:dns';
 import dns from 'node:dns/promises';
-import { Agent, buildConnector, fetch as undiciFetch, ProxyAgent } from 'undici';
-import type { Dispatcher } from 'undici';
+import { isTrustedOrigin, isWorkersRuntime, resolveWorkerHost } from './workers-upstream';
+import type { Agent, buildConnector, Dispatcher } from 'undici';
+
+// undici 6 在模块初始化时动态编译 llhttp WASM，workerd 禁止此操作。
+// Agent 工厂是同步接口，保留同步延迟加载，仅 Node 请求需要该模块。
+function nodeUndici(): typeof import('undici') {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return require('undici');
+}
 
 /** 去掉 URL.hostname 对 IPv6 附加的方括号（"[::1]" → "::1"） */
 function stripBrackets(host: string): string {
@@ -96,9 +103,14 @@ export async function isBlockedByDNS(urlString: string): Promise<boolean> {
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':')) {
       return isPrivateIP(hostname);
     }
+    if (isWorkersRuntime()) {
+      const addresses = await resolveWorkerHost(hostname, originalFetch);
+      return !addresses.length || addresses.some(isPrivateIP);
+    }
     const result = await dns.lookup(hostname, { all: true });
     return result.some((r) => isPrivateIP(r.address));
   } catch {
+    if (isWorkersRuntime()) return true;
     return false; // 解析失败不阻断，交给后续请求处理
   }
 }
@@ -166,6 +178,8 @@ const ssrfStorage = new AsyncLocalStorage<SSRFProtectionContext>();
  */
 export function createSSRFAgent(options: { allowPrivate?: boolean } = {}): Agent {
   const { allowPrivate = false } = options;
+
+  const { Agent, buildConnector } = nodeUndici();
 
   function safeLookup(
     hostname: string,
@@ -305,10 +319,35 @@ export function createUpstreamDispatcher(
       targetHost = '';
     }
     if (!targetHost || !isNoProxyHost(targetHost)) {
+      const { ProxyAgent } = nodeUndici();
       return new ProxyAgent({ uri: proxyUrl });
     }
   }
   return createSSRFAgent({ allowPrivate: options.allowPrivate });
+}
+
+// 在全局包装之前保存 fetch，DoH 不得再次进入受保护作用域。
+const FETCH_BEFORE_SSRF = Symbol.for('libretv.ssrf.fetch.original');
+const fetchGlobals = globalThis as typeof globalThis & { [FETCH_BEFORE_SSRF]?: typeof fetch };
+const originalFetch = fetchGlobals[FETCH_BEFORE_SSRF] ??= globalThis.fetch.bind(globalThis);
+
+export async function fetchWorkerUpstream(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  if (!isWorkersRuntime()) throw new Error('仅限 Workers');
+  const request = new Request(input, { ...init, redirect: 'manual' });
+  const url = new URL(request.url);
+  if (!isTrustedOrigin(url) || !isValidProxyUrl(url.href) || await isBlockedByDNS(url.href)) {
+    throw new Error('跳转目标被拒绝: 非受信任的 Workers 来源或 DNS 地址不安全');
+  }
+  // 禁止 Host 覆盖及透传 Workers cf.resolveOverride 等路由选项。
+  request.headers.delete('host');
+  return originalFetch(url.href, {
+    method: request.method,
+    headers: request.headers,
+    body: request.body,
+    signal: request.signal,
+    redirect: 'manual',
+    cache: 'no-store',
+  });
 }
 
 const GLOBAL_FETCH_WRAPPED = Symbol.for('libretv.ssrf.fetch.wrapped');
@@ -334,8 +373,6 @@ export function installFetchSSRFProtection(): void {
   if (g[GLOBAL_FETCH_WRAPPED]) return;
   g[GLOBAL_FETCH_WRAPPED] = true;
 
-  const originalFetch = globalThis.fetch;
-
   globalThis.fetch = async function ssrfProtectedFetch(
     input: RequestInfo | URL,
     init?: RequestInit & { dispatcher?: unknown }
@@ -345,6 +382,8 @@ export function installFetchSSRFProtection(): void {
       return originalFetch(input, init);
     }
 
+    if (isWorkersRuntime()) return fetchWorkerUpstream(input, init);
+
     // 在受保护作用域内，如果未提供专属 dispatcher，自动注入安全专用的 Agent
     const agent = createUpstreamDispatcher({
       allowPrivate: ctx.allowPrivate,
@@ -353,6 +392,7 @@ export function installFetchSSRFProtection(): void {
     try {
       // input/init 走 undici 自己的重载签名：DOM 的 Request 类型与 undici 的
       // Request 类型在 duplex 上要求不同，直接传会报类型不兼容，这里只是同族对象互转
+      const { fetch: undiciFetch } = nodeUndici();
       const res = await undiciFetch(input as Parameters<typeof undiciFetch>[0], {
         ...(init as object),
         dispatcher: agent,
